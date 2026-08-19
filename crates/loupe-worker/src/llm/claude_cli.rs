@@ -226,8 +226,17 @@ impl LlmBackend for ClaudeCliBackend {
 
 		let mut cmd = sandbox.build(&self.bin);
 		cmd.arg("--dangerously-skip-permissions").arg("-p").arg(&req.prompt);
-		if _mcp_scratch.is_some() {
-			cmd.arg("--mcp-config").arg(SANDBOX_MCP_CONFIG);
+		if let Some(scratch) = &_mcp_scratch {
+			// In LOUPE_DISABLE_SANDBOX mode there is no bwrap mount, so
+			// the in-sandbox path does not exist; hand claude the real
+			// temp path instead.
+			if std::env::var_os(crate::sandbox::DISABLE_SANDBOX_ENV)
+				.is_some_and(|v| !v.is_empty())
+			{
+				cmd.arg("--mcp-config").arg(&scratch.config_path);
+			} else {
+				cmd.arg("--mcp-config").arg(SANDBOX_MCP_CONFIG);
+			}
 		}
 		cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
 

@@ -290,36 +290,61 @@ impl LlmCodeReviewScanner {
 		bkb_hint: &'static str, cancel: &CancellationToken,
 	) -> usize {
 		let sem = Arc::new(Semaphore::new(cfg.max_concurrent_files));
-		let mut handles = Vec::with_capacity(files.len());
-		for path in files {
-			if cancel.is_cancelled() {
+		// Up to three rounds: the initial fan-out plus two retry passes over
+		// the files whose sessions errored (transient API overload — 529s —
+		// disproportionately kills the longest, most engaged sessions, so a
+		// straight one-shot silently drops the most interesting files).
+		let mut pending: Vec<PathBuf> = files.to_vec();
+		for round in 0..3u8 {
+			if pending.is_empty() || cancel.is_cancelled() {
 				break;
 			}
-			let permit = sem.clone().acquire_owned().await.expect("semaphore not closed");
-			let backend = self.backend.clone();
-			let cfg_owned = cfg.clone();
-			let workdir = workdir.to_path_buf();
-			let path = path.clone();
-			let cancel = cancel.clone();
-			handles.push(tokio::spawn(async move {
-				let _permit = permit;
-				run_one(backend, &workdir, &path, &cfg_owned, repo_id, job_id, bkb_hint, cancel)
-					.await
-			}));
-		}
-
-		let mut errors = 0usize;
-		for h in handles {
-			match h.await {
-				Ok(Ok(())) => {},
-				Ok(Err(())) => errors += 1,
-				Err(e) => {
-					tracing::warn!(error = %e, "agent session task panicked");
-					errors += 1;
-				},
+			if round > 0 {
+				tracing::info!(
+					count = pending.len(),
+					round,
+					"retrying files whose agent sessions errored"
+				);
+				tokio::time::sleep(std::time::Duration::from_secs(60)).await;
 			}
+			let mut handles = Vec::with_capacity(pending.len());
+			for path in &pending {
+				if cancel.is_cancelled() {
+					break;
+				}
+				let permit = sem.clone().acquire_owned().await.expect("semaphore not closed");
+				let backend = self.backend.clone();
+				let cfg_owned = cfg.clone();
+				let workdir = workdir.to_path_buf();
+				let path = path.clone();
+				let cancel = cancel.clone();
+				handles.push((
+					path.clone(),
+					tokio::spawn(async move {
+						let _permit = permit;
+						run_one(
+							backend, &workdir, &path, &cfg_owned, repo_id, job_id, bkb_hint,
+							cancel,
+						)
+						.await
+					}),
+				));
+			}
+
+			let mut failed = Vec::new();
+			for (path, h) in handles {
+				match h.await {
+					Ok(Ok(())) => {},
+					Ok(Err(())) => failed.push(path),
+					Err(e) => {
+						tracing::warn!(error = %e, "agent session task panicked");
+						failed.push(path);
+					},
+				}
+			}
+			pending = failed;
 		}
-		errors
+		pending.len()
 	}
 }
 
